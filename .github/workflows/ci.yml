@@ -1,0 +1,125 @@
+name: CI
+
+# Every push runs the tests, on the runner and inside the built image.
+# A tag such as v1.0.0 also publishes ghcr.io/<owner>/recipe-sync:1.0.0
+# (linux/amd64), built and tested in the same job that pushes it.
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+
+# Nothing by default; each job asks for exactly what it needs.
+permissions: {}
+
+jobs:
+  tests:
+    name: Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the tests
+        run: |
+          git --version
+          python3 --version
+          python3 -m unittest discover -s tests -t tests -v
+
+  image-tests:
+    name: Tests inside the image (UID 568, read-only root, no capabilities)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the image
+        run: docker build --platform linux/amd64 --tag recipe-sync:test .
+      - name: Run the tests in the image
+        run: >-
+          docker run --rm --platform linux/amd64
+          --read-only --tmpfs /tmp:rw,nosuid,nodev,size=1g
+          --user 568:568 --cap-drop ALL --security-opt no-new-privileges
+          --network none
+          --env RECIPE_SYNC_IN_CONTAINER=1
+          --entrypoint python3 recipe-sync:test
+          -m unittest discover -s /app/tests -t /app/tests -v
+
+  host-keys:
+    name: GitHub host keys are current
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare github_known_hosts with https://api.github.com/meta
+        run: |
+          curl --fail --silent --show-error https://api.github.com/meta \
+            | python3 -c 'import json,sys; print("\n".join(sorted(json.load(sys.stdin)["ssh_keys"])))' > published
+          awk '$1 == "github.com" {print $2" "$3}' github_known_hosts | sort > ours
+          awk '$1 == "[ssh.github.com]:443" {print $2" "$3}' github_known_hosts | sort > ours-443
+          diff published ours
+          diff published ours-443
+
+  publish:
+    name: Publish to ghcr.io
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [tests, image-tests, host-keys]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Work out the image name
+        id: name
+        run: |
+          if ! [[ "$GITHUB_REF_NAME" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::Release tags must look like v1.2.3, not $GITHUB_REF_NAME"
+            exit 1
+          fi
+          owner="${GITHUB_REPOSITORY_OWNER,,}"   # image names must be lower case
+          echo "image=ghcr.io/${owner}/recipe-sync:${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+      - name: Build
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+        run: >-
+          docker build --platform linux/amd64
+          --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          --label "org.opencontainers.image.revision=${GITHUB_SHA}"
+          --label "org.opencontainers.image.version=${GITHUB_REF_NAME#v}"
+          --tag "$IMAGE" .
+      - name: Test the exact image being published
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+        run: >-
+          docker run --rm --platform linux/amd64
+          --read-only --tmpfs /tmp:rw,nosuid,nodev,size=1g
+          --user 568:568 --cap-drop ALL --security-opt no-new-privileges
+          --network none
+          --env RECIPE_SYNC_IN_CONTAINER=1
+          --entrypoint python3 "$IMAGE"
+          -m unittest discover -s /app/tests -t /app/tests
+      - name: Push
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          docker logout ghcr.io
